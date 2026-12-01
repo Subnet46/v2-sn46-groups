@@ -11,3 +11,43 @@ workspace = true
 [dependencies]
 # Module-owned error type (house rule).
 thiserror = "2"
+
+# This crate is its own repo (ADR 0023): the workspace settings sn46-shared's root carries.
+[workspace]
+resolver = "3"
+exclude = ["fuzz", "reference", "alloc-check"]
+
+[workspace.package]
+edition = "2024"
+version = "0.0.0"
+publish = false
+
+# TigerStyle: every warning matters, at the strictest setting we can keep clean.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+too_many_lines = "deny"
+too_many_arguments = "deny"
+disallowed_macros = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "warn"
+arithmetic_side_effects = "warn"
+cast_possible_truncation = "warn"
+cast_sign_loss = "warn"
+cast_possible_wrap = "warn"
+cognitive_complexity = "warn"
+
+# The canary build (L4, ADR 0010): release code with debug assertions and overflow checks on, run
+# on one router and in the dev proxy image, so assertions meet real traffic. A tripped assertion
+# fails one request, never the process.
+[profile.canary]
+inherits = "release"
+debug-assertions = true
+overflow-checks = true
+panic = "unwind"
