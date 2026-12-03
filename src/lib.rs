@@ -13,8 +13,11 @@
 //!   Groups never split within a boot; what was learned is lost on a restart (accepted).
 //! - A key refused as unauthorised or unpaid (401, 402, 403) is dead for ten minutes.
 //! - The next request goes to the open, live key with the fewest in flight whose group has room;
-//!   among equals, the one refused longest ago, then the lowest index.
+//!   among equals, the one refused longest ago, then the lowest index. A key whose account is about
+//!   to run dry is skipped ([`runway`], ADR 0027).
 #![forbid(unsafe_code)]
+
+pub mod runway;
 
 /// Most keys a proxy holds per provider (`SN46_KEYS_<PROVIDER>`, P4).
 pub const KEYS_MAX: usize = 8;
@@ -100,6 +103,9 @@ pub struct GroupView {
     pub in_flight: u32,
     /// 0 while one of its live keys is open; else when the first of them opens.
     pub closed_until_ms: u64,
+    /// Its live keys, bit `i` for key `i`: the ones whose accounts its runway is (ADR 0027). A
+    /// dead key's funded account must not keep a group of dry ones routable.
+    pub members: u8,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -189,6 +195,12 @@ impl Pool {
 
     /// Where the next request goes; a chosen key counts it in flight until [`Pool::done`].
     pub fn choose(&mut self, now_ms: u64) -> Choice {
+        self.choose_skipping(now_ms, 0)
+    }
+
+    /// As [`Pool::choose`], never key `i` when bit `i` of `skip` is set (its account is about to
+    /// run dry): `Busy` when only skipped keys could take it.
+    pub fn choose_skipping(&mut self, now_ms: u64, skip: u8) -> Choice {
         self.debug_check();
         if !self.keys.iter().any(|key| Self::live(key, now_ms)) {
             return Choice::NoLiveKey;
@@ -196,7 +208,9 @@ impl Pool {
         let mut best: Option<(usize, Key)> = None;
         for (index, key) in self.keys.iter().enumerate() {
             let room = self.group_in_flight(key.group) < self.group(key.group).capacity;
-            if !Self::open(key, now_ms) || !room {
+            let skipped =
+                u32::try_from(index).ok().and_then(|i| skip.checked_shr(i)).unwrap_or(0) & 1 == 1;
+            if !Self::open(key, now_ms) || !room || skipped {
                 continue;
             }
             // Fewest in flight; then refused longest ago (never refused first); then lowest index.
@@ -361,6 +375,14 @@ impl Pool {
             let keys = u8::try_from(members().count()).unwrap_or(u8::MAX);
             let dead = members().filter(|other| !Self::live(other, now_ms)).count();
             let open = members().any(|other| Self::open(other, now_ms));
+            let mask = self
+                .keys
+                .iter()
+                .enumerate()
+                .filter(|(_, other)| other.group == key.group && Self::live(other, now_ms))
+                .fold(0u8, |m, (i, _)| {
+                    m | 1u8.checked_shl(u32::try_from(i).unwrap_or(8)).unwrap_or(0)
+                });
             let reopens = members()
                 .filter(|other| Self::live(other, now_ms))
                 .map(|other| other.closed_until_ms);
@@ -371,6 +393,7 @@ impl Pool {
                 capacity: self.group(key.group).capacity,
                 in_flight: self.group_in_flight(key.group),
                 closed_until_ms: if open { 0 } else { reopens.min().unwrap_or(0) },
+                members: mask,
             });
         }
         views
