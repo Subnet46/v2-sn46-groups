@@ -115,6 +115,9 @@ impl Model {
                     capacity: self.cap[g],
                     in_flight: self.load(g),
                     closed_until_ms: if open { 0 } else { live.iter().map(|k| k.closed_until).min().unwrap_or(0) },
+                    members: (0..self.keys.len())
+                        .filter(|&i| self.keys[i].group == g && self.keys[i].dead_until <= now)
+                        .fold(0u8, |m, i| m | 1 << i),
                 }
             })
             .collect()
