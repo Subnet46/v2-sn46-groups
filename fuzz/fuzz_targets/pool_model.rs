@@ -4,7 +4,7 @@
 //! had room in its group; merges happen only where the reference saw three correlated refusals.
 #![no_main]
 use libfuzzer_sys::fuzz_target;
-use sn46_groups::{Choice, GroupView, KeyId, Learned, Outcome, Pool};
+use sn46_groups::{Choice, GroupView, KeyId, Learned, Outcome, Pool, Why};
 
 #[derive(Clone, Copy, Default)]
 struct K {
@@ -21,6 +21,9 @@ struct Model {
     keys: Vec<K>,
     cap: [u32; 8],
     streak: [u32; 8],
+    generation: [u32; 8],
+    last_cut: [Option<u64>; 8],
+    congested: [Option<u64>; 8],
     max: u32,
     pairs: Vec<Vec<u64>>,
 }
@@ -43,31 +46,54 @@ impl Model {
         self.keys[i].in_flight += 1;
         Choice::Key(KeyId::new(i as u8).unwrap())
     }
+    fn cut(&mut self, g: usize, sent: u32, why: Why, now: u64) -> Option<Learned> {
+        self.congested[g] = Some(self.congested[g].map_or(now, |at| at.max(now)));
+        if sent != self.generation[g] || self.last_cut[g].is_some_and(|at| now - at < 1_000) {
+            return None;
+        }
+        let (before, load) = (self.cap[g], self.load(g));
+        let after = (before.min(load) * 3 / 4).max(1).min(before);
+        self.generation[g] = self.generation[g].wrapping_add(1);
+        self.last_cut[g] = Some(now);
+        self.streak[g] = 0;
+        self.cap[g] = after;
+        let group = KeyId::new(g as u8).unwrap();
+        (after < before).then_some(Learned::Capacity { group, before, after, in_flight: load, why })
+    }
     fn done(&mut self, i: usize, outcome: Outcome, now: u64) -> Option<Learned> {
         let g = self.keys[i].group;
         let mut learned = None;
         match outcome {
             Outcome::Success => {
                 self.keys[i].backoff = 0;
-                if self.load(g) >= self.cap[g] {
+                let held = self.congested[g].is_some_and(|at| now.saturating_sub(at) < 10_000);
+                if self.load(g) >= self.cap[g] && !held && self.cap[g] < self.max {
                     self.streak[g] += 1;
-                    if self.streak[g] >= 32 {
+                    if self.streak[g] >= (self.cap[g] / 4).max(1) {
+                        let before = self.cap[g];
                         self.streak[g] = 0;
-                        self.cap[g] = (self.cap[g] + 1).min(self.max);
+                        self.cap[g] = (before + (before / 8).max(1)).min(self.max);
+                        let group = KeyId::new(g as u8).unwrap();
+                        let in_flight = self.load(g);
+                        let (after, why) = (self.cap[g], Why::Grew);
+                        learned = Some(Learned::Capacity { group, before, after, in_flight, why });
                     }
                 }
             }
-            Outcome::Refused { retry_after_ms } => {
+            Outcome::Slow { sent } => {
+                self.keys[i].backoff = 0;
+                learned = self.cut(g, sent, Why::Slow, now);
+            }
+            Outcome::Refused { retry_after_ms, sent } => {
                 let snap = (self.load(g), self.cap[g]);
-                self.cap[g] = (self.cap[g] / 2).max(1);
-                self.streak[g] = 0;
+                let cut = self.cut(g, sent, Why::Refused, now);
                 let k = &mut self.keys[i];
                 let backoff = k.backoff.clamp(2_000, 60_000);
                 k.closed_until = k.closed_until.max(now + retry_after_ms.map_or(backoff, |r| r.min(60_000)));
                 k.backoff = (backoff * 2).min(60_000);
                 k.refused_at = Some(now);
                 k.snap = snap;
-                learned = self.correlate(i, now);
+                learned = self.correlate(i, now).or(cut);
             }
             Outcome::Dead => self.keys[i].dead_until = now + 600_000,
             Outcome::Failed => {}
@@ -94,6 +120,9 @@ impl Model {
                 let capacity = self.cap[kept].max(self.cap[joined]);
                 self.keys.iter_mut().filter(|k| k.group == joined).for_each(|k| k.group = kept);
                 (self.cap[kept], self.streak[kept]) = (capacity, 0);
+                self.generation[kept] = self.generation[kept].max(self.generation[joined]).wrapping_add(1);
+                self.last_cut[kept] = self.last_cut[kept].max(self.last_cut[joined]);
+                self.congested[kept] = self.congested[kept].max(self.congested[joined]);
                 self.pairs.iter_mut().for_each(Vec::clear);
                 let id = |g: usize| KeyId::new(g as u8).unwrap();
                 return Some(Learned::Merged { kept: id(kept), joined: id(joined), capacity });
@@ -134,10 +163,14 @@ fuzz_target!(|data: &[u8]| {
         keys: (0..keys).map(|i| K { group: i, ..K::default() }).collect(),
         cap: [start; 8],
         streak: [0; 8],
+        generation: [0; 8],
+        last_cut: [None; 8],
+        congested: [None; 8],
         max,
         pairs: vec![Vec::new(); 64],
     };
-    let mut outstanding: Vec<KeyId> = Vec::new();
+    // Each call in flight with the generation its group had when it was chosen.
+    let mut outstanding: Vec<(KeyId, u32)> = Vec::new();
     let mut now: u64 = 0;
     for op in ops.chunks(2) {
         let (kind, arg) = (op[0], op.get(1).copied().unwrap_or(0));
@@ -146,16 +179,22 @@ fuzz_target!(|data: &[u8]| {
                 let got = pool.choose(now);
                 assert_eq!(got, model.choose(now));
                 if let Choice::Key(id) = got {
-                    outstanding.push(id);
+                    outstanding.push((id, pool.generation(id)));
                 }
             }
+            2 if !outstanding.is_empty() && kind & 0x80 != 0 => {
+                let (id, sent) = outstanding[usize::from(arg) % outstanding.len()];
+                let g = model.keys[usize::from(id.get())].group;
+                assert_eq!(pool.slow(id, sent, now), model.cut(g, sent, Why::Slow, now));
+            }
             2 if !outstanding.is_empty() => {
-                let id = outstanding.swap_remove(usize::from(arg) % outstanding.len());
-                let outcome = match (kind >> 2) % 6 {
+                let (id, sent) = outstanding.swap_remove(usize::from(arg) % outstanding.len());
+                let outcome = match (kind >> 2) % 7 {
                     0 | 1 => Outcome::Success,
-                    2 => Outcome::Refused { retry_after_ms: None },
-                    3 => Outcome::Refused { retry_after_ms: Some(u64::from(arg) * 500) },
+                    2 => Outcome::Refused { retry_after_ms: None, sent },
+                    3 => Outcome::Refused { retry_after_ms: Some(u64::from(arg) * 500), sent },
                     4 => Outcome::Dead,
+                    5 => Outcome::Slow { sent },
                     _ => Outcome::Failed,
                 };
                 assert_eq!(pool.done(id, outcome, now), model.done(usize::from(id.get()), outcome, now));

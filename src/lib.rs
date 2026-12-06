@@ -3,10 +3,14 @@
 //! is an argument, so every rule is deterministic and fuzzable.
 //!
 //! - Each key starts as its own group, at the provider's starting capacity (`sn46-providers`).
-//! - A group grows by one after [`GROW_AFTER`] successes in a row while it was full, up to the
-//!   provider's maximum.
-//! - A refusal (429, account busy) halves the group's capacity, never below one, and closes the
-//!   refused key for the provider's Retry-After, or for 2 s doubling to 60 s.
+//! - Congestion is a refusal (429, account busy) or a slow first token (the provider queued the
+//!   call): it cuts the group to three quarters of what it carries, never below one, at most once
+//!   per [`CUT_GAP_MS`] and only for a call sent since the group's last cut (its generation), so
+//!   the calls of one overload cut once, not once each. A refusal also closes the refused key for
+//!   the provider's Retry-After, or for 2 s doubling to 60 s.
+//! - [`GROW_HOLD_MS`] after its last congestion signal (one too stale to cut included), a full
+//!   group grows by an eighth of its capacity per quarter of its capacity of fast successes, up to
+//!   the provider's maximum.
 //! - Two groups merge when, [`MERGE_AFTER`] times within ten minutes, a key of one is refused
 //!   within a second of a key of the other while the two together carried less than their
 //!   capacities: they share a limit. The merged group keeps the larger capacity, not the sum.
@@ -21,8 +25,10 @@ pub mod runway;
 
 /// Most keys a proxy holds per provider (`SN46_KEYS_<PROVIDER>`, P4).
 pub const KEYS_MAX: usize = 8;
-/// Successes in a row while full before a group grows by one.
-pub const GROW_AFTER: u32 = 32;
+/// Calls of one group closer than this cut it once.
+pub const CUT_GAP_MS: u64 = 1_000;
+/// How long after a cut a group does not grow.
+pub const GROW_HOLD_MS: u64 = 10_000;
 /// The first wait after a refusal without Retry-After; doubled on each refusal in a row.
 pub const BACKOFF_FIRST_MS: u64 = 2_000;
 /// The longest wait after a refusal, Retry-After included.
@@ -53,14 +59,16 @@ impl KeyId {
     }
 }
 
-/// How a call through a key ended.
+/// How a call through a key ended. `sent` is the group's [`Pool::generation`] when it was chosen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
-    /// The provider answered.
+    /// The provider answered, its first token in time.
     Success,
+    /// The provider answered, its first token late: it queued the call (congestion).
+    Slow { sent: u32 },
     /// 429 or "account busy", with the provider's Retry-After if it gave one. A refusal counts
     /// whenever it arrives, also after 17 s.
-    Refused { retry_after_ms: Option<u64> },
+    Refused { retry_after_ms: Option<u64>, sent: u32 },
     /// 401, 402 or 403: the key is unusable for now.
     Dead,
     /// Anything else (a broken connection, a 5xx): the request is released, nothing is learned.
@@ -77,11 +85,31 @@ pub enum Choice {
     NoLiveKey,
 }
 
-/// What a call taught, for the log (`GroupLearned`).
+/// What a call taught, for the log (`GroupLearned`, `GroupCapacityChanged`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Learned {
     /// The groups of `kept` and `joined` share a limit; the merged group carries `capacity`.
     Merged { kept: KeyId, joined: KeyId, capacity: u32 },
+    /// The capacity of the group named by `group` changed, carrying `in_flight`.
+    Capacity { group: KeyId, before: u32, after: u32, in_flight: u32, why: Why },
+}
+
+/// Why a capacity changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Why {
+    Refused,
+    Slow,
+    Grew,
+}
+
+impl Why {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Refused => "refused",
+            Self::Slow => "slow",
+            Self::Grew => "grew",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -128,6 +156,12 @@ struct Key {
 struct Group {
     capacity: u32,
     full_successes: u32,
+    /// Raised by every cut and merge: a call sent before it is no evidence against the new size.
+    generation: u32,
+    last_cut_ms: Option<u64>,
+    /// The last congestion signal, a stale one too: growth waits [`GROW_HOLD_MS`] after it, so a
+    /// provider that answers some calls fast while it queues the rest never grows.
+    congested_ms: Option<u64>,
 }
 
 /// The keys of one provider in this proxy.
@@ -183,6 +217,12 @@ impl Pool {
     fn group_in_flight(&self, first: u8) -> u32 {
         let members = self.keys.iter().filter(|key| key.group == first);
         members.fold(0u32, |sum, key| sum.saturating_add(key.in_flight))
+    }
+
+    /// The generation of the group of `id`: kept with a call when it is chosen, given back in its
+    /// [`Outcome`] and to [`Pool::slow`].
+    pub fn generation(&self, id: KeyId) -> u32 {
+        self.group(self.group_of(id)).generation
     }
 
     fn live(key: &Key, now_ms: u64) -> bool {
@@ -241,11 +281,17 @@ impl Pool {
         let in_flight = self.group_in_flight(first);
         debug_assert!(self.key(id).in_flight > 0, "done for a call that was never chosen");
         let learned = match outcome {
-            Outcome::Success => {
-                self.succeeded(id, in_flight >= self.group(first).capacity);
-                None
+            Outcome::Success => self.succeeded(id, in_flight >= self.group(first).capacity, now_ms),
+            Outcome::Slow { sent } => {
+                self.answered(id);
+                self.cut(first, sent, Why::Slow, now_ms)
             }
-            Outcome::Refused { retry_after_ms } => self.refused(id, retry_after_ms, now_ms),
+            Outcome::Refused { retry_after_ms, sent } => {
+                // The merge test weighs what the group could carry before this refusal cut it.
+                let capacity = self.group(first).capacity;
+                let cut = self.cut(first, sent, Why::Refused, now_ms);
+                self.refused(id, retry_after_ms, capacity, now_ms).or(cut)
+            }
             Outcome::Dead => {
                 if let Some(key) = self.keys.get_mut(id.at()) {
                     key.dead_until_ms = now_ms.saturating_add(DEAD_MS);
@@ -261,31 +307,82 @@ impl Pool {
         learned
     }
 
-    fn succeeded(&mut self, id: KeyId, full: bool) {
-        let first = usize::from(self.group_of(id));
+    /// A call through `id`, still in flight, got its first token late: the provider queued it.
+    /// Cuts as a [`Outcome::Slow`] would, without ending the call; its end then reports
+    /// `Outcome::Slow` again, which this cut has made stale.
+    pub fn slow(&mut self, id: KeyId, sent: u32, now_ms: u64) -> Option<Learned> {
+        debug_assert!(self.key(id).in_flight > 0, "slow for a call that was never chosen");
+        let learned = self.cut(self.group_of(id), sent, Why::Slow, now_ms);
+        self.debug_check();
+        learned
+    }
+
+    /// Cuts group `first` to three quarters of what it carries, never below one, unless the call
+    /// was sent before its last cut or the last cut was under [`CUT_GAP_MS`] ago.
+    fn cut(&mut self, first: u8, sent: u32, why: Why, now_ms: u64) -> Option<Learned> {
+        let in_flight = self.group_in_flight(first);
+        let group = self.groups.get_mut(usize::from(first))?;
+        group.congested_ms = Some(group.congested_ms.map_or(now_ms, |at| at.max(now_ms)));
+        let recent = group.last_cut_ms.is_some_and(|at| now_ms.saturating_sub(at) < CUT_GAP_MS);
+        if sent != group.generation || recent {
+            return None;
+        }
+        let before = group.capacity;
+        let after = (u64::from(before.min(in_flight)) * 3 / 4).max(1);
+        let after = u32::try_from(after).unwrap_or(before).min(before);
+        group.generation = group.generation.wrapping_add(1);
+        group.last_cut_ms = Some(now_ms);
+        group.full_successes = 0;
+        group.capacity = after;
+        (after < before).then_some(Learned::Capacity {
+            group: KeyId(first),
+            before,
+            after,
+            in_flight,
+            why,
+        })
+    }
+
+    fn answered(&mut self, id: KeyId) {
         if let Some(key) = self.keys.get_mut(id.at()) {
             key.backoff_ms = 0;
         }
-        let capacity_max = self.capacity_max;
-        let Some(group) = self.groups.get_mut(first) else { return };
-        if !full {
-            return;
-        }
-        group.full_successes = group.full_successes.saturating_add(1);
-        if group.full_successes >= GROW_AFTER {
-            group.full_successes = 0;
-            group.capacity = group.capacity.saturating_add(1).min(capacity_max);
-        }
     }
 
-    fn refused(&mut self, id: KeyId, retry_after_ms: Option<u64>, now_ms: u64) -> Option<Learned> {
+    fn succeeded(&mut self, id: KeyId, full: bool, now_ms: u64) -> Option<Learned> {
+        self.answered(id);
         let first = self.group_of(id);
-        let carrying = self.group_in_flight(first);
-        let capacity = self.group(first).capacity;
-        if let Some(group) = self.groups.get_mut(usize::from(first)) {
-            group.capacity = (group.capacity / 2).max(1);
-            group.full_successes = 0;
+        let in_flight = self.group_in_flight(first);
+        let capacity_max = self.capacity_max;
+        let group = self.groups.get_mut(usize::from(first))?;
+        let held = group.congested_ms.is_some_and(|at| now_ms.saturating_sub(at) < GROW_HOLD_MS);
+        if !full || held || group.capacity >= capacity_max {
+            return None;
         }
+        group.full_successes = group.full_successes.saturating_add(1);
+        if group.full_successes < (group.capacity / 4).max(1) {
+            return None;
+        }
+        let before = group.capacity;
+        group.full_successes = 0;
+        group.capacity = before.saturating_add((before / 8).max(1)).min(capacity_max);
+        Some(Learned::Capacity {
+            group: KeyId(first),
+            before,
+            after: group.capacity,
+            in_flight,
+            why: Why::Grew,
+        })
+    }
+
+    fn refused(
+        &mut self,
+        id: KeyId,
+        retry_after_ms: Option<u64>,
+        capacity: u32,
+        now_ms: u64,
+    ) -> Option<Learned> {
+        let carrying = self.group_in_flight(self.group_of(id));
         if let Some(key) = self.keys.get_mut(id.at()) {
             let backoff = key.backoff_ms.clamp(BACKOFF_FIRST_MS, BACKOFF_MAX_MS);
             let wait = retry_after_ms.map_or(backoff, |after| after.min(BACKOFF_MAX_MS));
@@ -348,12 +445,17 @@ impl Pool {
     fn merge(&mut self, a: KeyId, b: KeyId) -> Learned {
         let (ga, gb) = (self.group_of(a), self.group_of(b));
         let (kept, joined) = if ga < gb { (ga, gb) } else { (gb, ga) };
-        let capacity = self.group(kept).capacity.max(self.group(joined).capacity);
+        let (k, j) = (self.group(kept), self.group(joined));
+        let capacity = k.capacity.max(j.capacity);
         for key in self.keys.iter_mut().filter(|key| key.group == joined) {
             key.group = kept;
         }
         if let Some(group) = self.groups.get_mut(usize::from(kept)) {
-            *group = Group { capacity, full_successes: 0 };
+            // A call sent to either group before the merge is no evidence against the merged one.
+            let generation = k.generation.max(j.generation).wrapping_add(1);
+            let last_cut_ms = k.last_cut_ms.max(j.last_cut_ms);
+            let congested_ms = k.congested_ms.max(j.congested_ms);
+            *group = Group { capacity, full_successes: 0, generation, last_cut_ms, congested_ms };
         }
         if let Some(group) = self.groups.get_mut(usize::from(joined)) {
             *group = Group::default();
