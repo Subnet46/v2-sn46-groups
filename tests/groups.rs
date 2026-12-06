@@ -1,7 +1,8 @@
 //! The rules of GRILL Q1, one test each.
 
 use sn46_groups::{
-    BACKOFF_MAX_MS, Choice, DEAD_MS, GROW_AFTER, KeyId, Learned, Outcome, Pool, PoolError,
+    BACKOFF_MAX_MS, CUT_GAP_MS, Choice, DEAD_MS, GROW_HOLD_MS, KeyId, Learned, Outcome, Pool,
+    PoolError, Why,
 };
 
 fn key(index: u8) -> KeyId {
@@ -15,7 +16,21 @@ fn chosen(pool: &mut Pool, now: u64) -> KeyId {
     }
 }
 
-const REFUSED: Outcome = Outcome::Refused { retry_after_ms: None };
+/// A refusal of a call sent at the group's current generation.
+fn refused(pool: &Pool, id: KeyId) -> Outcome {
+    Outcome::Refused { retry_after_ms: None, sent: pool.generation(id) }
+}
+
+fn capacity(pool: &Pool) -> u32 {
+    pool.groups(0)[0].capacity
+}
+
+/// Fills a one-key pool to `load` in flight.
+fn fill(pool: &mut Pool, load: u32, now: u64) {
+    while pool.groups(now)[0].in_flight < load {
+        chosen(pool, now);
+    }
+}
 
 #[test]
 fn each_key_starts_as_its_own_group_and_a_full_group_is_busy() {
@@ -28,46 +43,126 @@ fn each_key_starts_as_its_own_group_and_a_full_group_is_busy() {
     assert_eq!(chosen(&mut pool, 1), key(1));
 }
 
+/// Keeps a one-key pool full and ends `n` calls fast at `now`.
+fn full_successes(pool: &mut Pool, n: u32, now: u64) {
+    for _ in 0..n {
+        let cap = pool.groups(now)[0].capacity;
+        fill(pool, cap, now);
+        pool.done(key(0), Outcome::Success, now);
+    }
+}
+
 #[test]
-fn a_full_group_grows_after_its_successes_and_stops_at_the_maximum() {
-    let mut pool = Pool::new(1, 1, 2).unwrap();
-    for _ in 0..GROW_AFTER {
-        assert_eq!(pool.groups(0)[0].capacity, 1);
-        chosen(&mut pool, 0);
-        pool.done(key(0), Outcome::Success, 0);
-    }
-    assert_eq!(pool.groups(0)[0].capacity, 2);
-    for _ in 0..(GROW_AFTER * 3) {
-        chosen(&mut pool, 0);
-        chosen(&mut pool, 0);
-        pool.done(key(0), Outcome::Success, 0);
-        pool.done(key(0), Outcome::Success, 0);
-    }
-    assert_eq!(pool.groups(0)[0].capacity, 2, "never above the provider's maximum");
+fn a_full_group_grows_an_eighth_per_quarter_of_fast_successes_up_to_the_maximum() {
+    let mut pool = Pool::new(1, 64, 200).unwrap();
+    full_successes(&mut pool, 15, 0);
+    assert_eq!(capacity(&pool), 64);
+    full_successes(&mut pool, 1, 0);
+    assert_eq!(capacity(&pool), 72, "16 fast successes while full add 8");
+    full_successes(&mut pool, 2_000, 0);
+    assert_eq!(capacity(&pool), 200, "never above the provider's maximum");
+    let mut tiny = Pool::new(1, 1, 4).unwrap();
+    full_successes(&mut tiny, 1, 0);
+    assert_eq!(capacity(&tiny), 2, "at least one per success when small");
+}
+
+#[test]
+fn capacity_regrows_within_minutes_after_a_cut() {
+    let mut pool = Pool::new(1, 200, 200).unwrap();
+    fill(&mut pool, 160, 0);
+    let slow = Outcome::Slow { sent: pool.generation(key(0)) };
+    pool.done(key(0), slow, 0);
+    assert_eq!(capacity(&pool), 120, "three quarters of the 160 it carried");
+    full_successes(&mut pool, 100, GROW_HOLD_MS - 1);
+    assert_eq!(capacity(&pool), 120, "no growth right after a cut");
+    // About 12 completions a second, as long streams finish: back to 200 inside a minute.
+    full_successes(&mut pool, 600, GROW_HOLD_MS);
+    assert_eq!(capacity(&pool), 200);
 }
 
 #[test]
 fn successes_below_capacity_teach_nothing() {
     let mut pool = Pool::new(1, 4, 512).unwrap();
-    for _ in 0..(GROW_AFTER * 2) {
+    for _ in 0..64 {
         chosen(&mut pool, 0);
         pool.done(key(0), Outcome::Success, 0);
     }
-    assert_eq!(pool.groups(0)[0].capacity, 4);
+    assert_eq!(capacity(&pool), 4);
 }
 
 #[test]
-fn a_refusal_halves_capacity_never_below_one_and_closes_the_key_with_backoff() {
+fn slow_successes_do_not_grow_capacity() {
+    let mut pool = Pool::new(1, 8, 512).unwrap();
+    for at in 0..100u64 {
+        fill(&mut pool, 8, at * CUT_GAP_MS);
+        let stale = Outcome::Slow { sent: pool.generation(key(0)).wrapping_sub(1) };
+        pool.done(key(0), stale, at * CUT_GAP_MS);
+    }
+    assert_eq!(capacity(&pool), 8, "late first tokens never count as room");
+}
+
+#[test]
+fn a_provider_queueing_some_calls_does_not_grow_on_the_fast_ones() {
+    // It answers its first calls fast and queues the rest: the late ones, though sent before the
+    // last cut (stale, so they cut nothing), keep the group from growing on the fast ones.
+    let mut pool = Pool::new(1, 16, 512).unwrap();
+    fill(&mut pool, 16, 0);
+    let stale = pool.generation(key(0)).wrapping_sub(1);
+    for at in (GROW_HOLD_MS..GROW_HOLD_MS * 6).step_by(1_000) {
+        pool.done(key(0), Outcome::Slow { sent: stale }, at);
+        full_successes(&mut pool, 8, at);
+    }
+    assert_eq!(capacity(&pool), 16, "no growth while calls still come back late");
+    full_successes(&mut pool, 8, GROW_HOLD_MS * 6 + GROW_HOLD_MS);
+    assert!(capacity(&pool) > 16, "quiet for the hold: it grows again");
+}
+
+#[test]
+fn a_burst_of_refusals_cuts_once() {
+    let mut pool = Pool::new(1, 512, 512).unwrap();
+    fill(&mut pool, 300, 0);
+    let sent = pool.generation(key(0));
+    let mut cuts = 0;
+    for at in 0..200u64 {
+        let outcome = Outcome::Refused { retry_after_ms: Some(1), sent };
+        cuts += usize::from(pool.done(key(0), outcome, at * 50).is_some());
+    }
+    assert_eq!(cuts, 1, "calls sent before the cut are no evidence against it");
+    assert_eq!(capacity(&pool), 225, "three quarters of the 300 it carried");
+}
+
+#[test]
+fn a_slow_first_token_cuts_to_the_load_it_was_queued_at_without_ending_the_call() {
+    let mut pool = Pool::new(1, 512, 512).unwrap();
+    fill(&mut pool, 40, 0);
+    let sent = pool.generation(key(0));
+    let learned = pool.slow(key(0), sent, 0);
+    let Some(Learned::Capacity { before, after, in_flight, why, .. }) = learned else {
+        panic!("{learned:?}")
+    };
+    assert_eq!((before, after, in_flight, why), (512, 30, 40, Why::Slow));
+    assert_eq!(pool.groups(0)[0].in_flight, 40, "the call is still running");
+    assert_eq!(pool.done(key(0), Outcome::Slow { sent }, 5_000), None, "one cut per call");
+    // A call sent after the cut that is slow again cuts again, a second later.
+    let again = pool.generation(key(0));
+    assert_eq!(pool.slow(key(0), again, 500), None, "not twice within a second");
+    assert!(pool.slow(key(0), again, CUT_GAP_MS).is_some());
+}
+
+#[test]
+fn a_refusal_cuts_never_below_one_and_closes_the_key_with_backoff() {
     let mut pool = Pool::new(1, 5, 512).unwrap();
     chosen(&mut pool, 0);
-    pool.done(key(0), REFUSED, 0);
-    assert_eq!(pool.groups(0)[0].capacity, 2);
+    let first = refused(&pool, key(0));
+    pool.done(key(0), first, 0);
+    assert_eq!(capacity(&pool), 1, "three quarters of one call, never below one");
     assert_eq!(pool.choose(1_999), Choice::Busy, "closed for 2 s");
     let mut now = 2_000;
     let mut waits = Vec::new();
     for _ in 0..7 {
         chosen(&mut pool, now);
-        pool.done(key(0), REFUSED, now);
+        let outcome = refused(&pool, key(0));
+        pool.done(key(0), outcome, now);
         let reopens = pool.groups(now)[0].closed_until_ms;
         waits.push(reopens - now);
         now = reopens;
@@ -77,7 +172,8 @@ fn a_refusal_halves_capacity_never_below_one_and_closes_the_key_with_backoff() {
     chosen(&mut pool, now);
     pool.done(key(0), Outcome::Success, now);
     chosen(&mut pool, now);
-    pool.done(key(0), REFUSED, now);
+    let outcome = refused(&pool, key(0));
+    pool.done(key(0), outcome, now);
     assert_eq!(pool.groups(now)[0].closed_until_ms - now, 2_000, "a success resets the backoff");
 }
 
@@ -85,11 +181,17 @@ fn a_refusal_halves_capacity_never_below_one_and_closes_the_key_with_backoff() {
 fn a_retry_after_is_kept_up_to_a_minute() {
     let mut pool = Pool::new(1, 4, 512).unwrap();
     chosen(&mut pool, 0);
-    pool.done(key(0), Outcome::Refused { retry_after_ms: Some(7_000) }, 0);
+    pool.done(key(0), Outcome::Refused { retry_after_ms: Some(7_000), sent: 0 }, 0);
     assert_eq!(pool.groups(0)[0].closed_until_ms, 7_000);
     chosen(&mut pool, 7_000);
-    pool.done(key(0), Outcome::Refused { retry_after_ms: Some(3_600_000) }, 7_000);
+    pool.done(key(0), Outcome::Refused { retry_after_ms: Some(3_600_000), sent: 0 }, 7_000);
     assert_eq!(pool.groups(7_000)[0].closed_until_ms, 7_000 + BACKOFF_MAX_MS);
+}
+
+/// A refusal of a call sent before the group's last cut: it closes the key and is evidence for a
+/// merge, but cuts nothing, so the merge rule is tested alone.
+fn refused_stale(pool: &Pool, id: KeyId) -> Outcome {
+    Outcome::Refused { retry_after_ms: None, sent: pool.generation(id).wrapping_sub(1) }
 }
 
 /// Both keys refused within `apart` ms of each other, while carrying `load` each.
@@ -97,9 +199,10 @@ fn correlated(pool: &mut Pool, at: u64, apart: u64, load: u32) -> Option<Learned
     for _ in 0..load {
         assert!(matches!(pool.choose(at), Choice::Key(_)));
     }
-    let first = pool.done(key(0), REFUSED, at);
-    assert!(first.is_none() || load > 0);
-    pool.done(key(1), REFUSED, at + apart)
+    let first = refused_stale(pool, key(0));
+    assert_eq!(pool.done(key(0), first, at), None);
+    let second = refused_stale(pool, key(1));
+    pool.done(key(1), second, at + apart)
 }
 
 #[test]
@@ -168,7 +271,7 @@ fn among_equals_the_key_refused_longest_ago_goes_first() {
     let mut pool = Pool::new(3, 4, 512).unwrap();
     for (index, at) in [(0, 10_000), (1, 5_000)] {
         while chosen(&mut pool, at) != key(index) {}
-        pool.done(key(index), Outcome::Refused { retry_after_ms: Some(1) }, at);
+        pool.done(key(index), Outcome::Refused { retry_after_ms: Some(1), sent: 0 }, at);
         for other in 0..3 {
             while pool.groups(at).iter().any(|g| g.first == key(other) && g.in_flight > 0) {
                 pool.done(key(other), Outcome::Failed, at);
@@ -207,8 +310,8 @@ fn a_shorter_retry_after_never_shortens_a_longer_cooldown() {
     let mut pool = Pool::new(1, 4, 512).unwrap();
     chosen(&mut pool, 0);
     chosen(&mut pool, 0);
-    pool.done(key(0), Outcome::Refused { retry_after_ms: Some(60_000) }, 0);
-    pool.done(key(0), Outcome::Refused { retry_after_ms: Some(1_000) }, 10);
+    pool.done(key(0), Outcome::Refused { retry_after_ms: Some(60_000), sent: 0 }, 0);
+    pool.done(key(0), Outcome::Refused { retry_after_ms: Some(1_000), sent: 0 }, 10);
     assert_eq!(pool.groups(10)[0].closed_until_ms, 60_000);
     assert_eq!(pool.choose(30_000), Choice::Busy);
 }
