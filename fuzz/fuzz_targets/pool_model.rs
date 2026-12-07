@@ -20,7 +20,10 @@ struct K {
 struct Model {
     keys: Vec<K>,
     cap: [u32; 8],
-    streak: [u32; 8],
+    /// Each group's last calls, oldest first: true for a late first token.
+    late: [Vec<bool>; 8],
+    /// Calls counted per group: the next sample number.
+    seen: [u64; 8],
     generation: [u32; 8],
     last_cut: [Option<u64>; 8],
     congested: [Option<u64>; 8],
@@ -52,13 +55,27 @@ impl Model {
             return None;
         }
         let (before, load) = (self.cap[g], self.load(g));
-        let after = (before.min(load) * 3 / 4).max(1).min(before);
+        let floor = if why == Why::Slow { before.div_ceil(2) } else { 0 };
+        let after = (before.min(load) * 3 / 4).max(floor).max(1).min(before);
         self.generation[g] = self.generation[g].wrapping_add(1);
         self.last_cut[g] = Some(now);
-        self.streak[g] = 0;
         self.cap[g] = after;
         let group = KeyId::new(g as u8).unwrap();
         (after < before).then_some(Learned::Capacity { group, before, after, in_flight: load, why })
+    }
+    fn record(&mut self, g: usize, late: bool) {
+        self.seen[g] += 1;
+        self.late[g].push(late);
+        if self.late[g].len() > 20 {
+            self.late[g].remove(0);
+        }
+    }
+    /// A slow cut once five of the last twenty calls were late.
+    fn slow_cut(&mut self, g: usize, sent: u32, now: u64) -> Option<Learned> {
+        if self.late[g].iter().filter(|&&l| l).count() < 5 {
+            return None;
+        }
+        self.cut(g, sent, Why::Slow, now)
     }
     fn done(&mut self, i: usize, outcome: Outcome, now: u64) -> Option<Learned> {
         let g = self.keys[i].group;
@@ -68,21 +85,17 @@ impl Model {
                 self.keys[i].backoff = 0;
                 let held = self.congested[g].is_some_and(|at| now.saturating_sub(at) < 10_000);
                 if self.load(g) >= self.cap[g] && !held && self.cap[g] < self.max {
-                    self.streak[g] += 1;
-                    if self.streak[g] >= (self.cap[g] / 4).max(1) {
-                        let before = self.cap[g];
-                        self.streak[g] = 0;
-                        self.cap[g] = (before + (before / 8).max(1)).min(self.max);
-                        let group = KeyId::new(g as u8).unwrap();
-                        let in_flight = self.load(g);
-                        let (after, why) = (self.cap[g], Why::Grew);
-                        learned = Some(Learned::Capacity { group, before, after, in_flight, why });
-                    }
+                    let before = self.cap[g];
+                    self.cap[g] = (before + (before / 8).max(1)).min(self.max);
+                    let group = KeyId::new(g as u8).unwrap();
+                    let in_flight = self.load(g);
+                    let (after, why) = (self.cap[g], Why::Grew);
+                    learned = Some(Learned::Capacity { group, before, after, in_flight, why });
                 }
             }
             Outcome::Slow { sent } => {
                 self.keys[i].backoff = 0;
-                learned = self.cut(g, sent, Why::Slow, now);
+                learned = self.slow_cut(g, sent, now);
             }
             Outcome::Refused { retry_after_ms, sent } => {
                 let snap = (self.load(g), self.cap[g]);
@@ -119,7 +132,10 @@ impl Model {
                 let (kept, joined) = (me.group.min(them.group), me.group.max(them.group));
                 let capacity = self.cap[kept].max(self.cap[joined]);
                 self.keys.iter_mut().filter(|k| k.group == joined).for_each(|k| k.group = kept);
-                (self.cap[kept], self.streak[kept]) = (capacity, 0);
+                self.cap[kept] = capacity;
+                self.seen[kept] = self.seen[kept].max(self.seen[joined]) + 20;
+                self.late[kept].clear();
+                self.late[joined].clear();
                 self.generation[kept] = self.generation[kept].max(self.generation[joined]).wrapping_add(1);
                 self.last_cut[kept] = self.last_cut[kept].max(self.last_cut[joined]);
                 self.congested[kept] = self.congested[kept].max(self.congested[joined]);
@@ -162,15 +178,17 @@ fuzz_target!(|data: &[u8]| {
     let mut model = Model {
         keys: (0..keys).map(|i| K { group: i, ..K::default() }).collect(),
         cap: [start; 8],
-        streak: [0; 8],
+        late: Default::default(),
+        seen: [0; 8],
         generation: [0; 8],
         last_cut: [None; 8],
         congested: [None; 8],
         max,
         pairs: vec![Vec::new(); 64],
     };
-    // Each call in flight with the generation its group had when it was chosen.
-    let mut outstanding: Vec<(KeyId, u32)> = Vec::new();
+    // Each call in flight with the generation its group had when it was chosen, and its sample
+    // number once counted on time.
+    let mut outstanding: Vec<(KeyId, u32, Option<u64>)> = Vec::new();
     let mut now: u64 = 0;
     for op in ops.chunks(2) {
         let (kind, arg) = (op[0], op.get(1).copied().unwrap_or(0));
@@ -179,16 +197,43 @@ fuzz_target!(|data: &[u8]| {
                 let got = pool.choose(now);
                 assert_eq!(got, model.choose(now));
                 if let Choice::Key(id) = got {
-                    outstanding.push((id, pool.generation(id)));
+                    outstanding.push((id, pool.generation(id), None));
                 }
             }
-            2 if !outstanding.is_empty() && kind & 0x80 != 0 => {
-                let (id, sent) = outstanding[usize::from(arg) % outstanding.len()];
+            2 if !outstanding.is_empty() && kind & 0xE0 == 0x60 => {
+                let at = usize::from(arg) % outstanding.len();
+                let (id, sent, sample) = outstanding[at];
+                let Some(sample) = sample else { continue };
                 let g = model.keys[usize::from(id.get())].group;
-                assert_eq!(pool.slow(id, sent, now), model.cut(g, sent, Why::Slow, now));
+                let age = model.seen[g].checked_sub(sample + 1).filter(|age| *age < 20);
+                let len = model.late[g].len() as u64;
+                let expected = match age.filter(|age| *age < len) {
+                    Some(age) => {
+                        model.late[g][(len - 1 - age) as usize] = true;
+                        model.slow_cut(g, sent, now)
+                    }
+                    None => None,
+                };
+                assert_eq!(pool.late_after_all(id, sample, sent, now), expected);
+            }
+            2 if !outstanding.is_empty() && kind & 0xC0 == 0x40 => {
+                let at = usize::from(arg) % outstanding.len();
+                let id = outstanding[at].0;
+                let g = model.keys[usize::from(id.get())].group;
+                let expected = model.seen[g];
+                model.record(g, false);
+                let sample = pool.on_time(id);
+                assert_eq!(sample, expected);
+                outstanding[at].2 = Some(sample);
+            }
+            2 if !outstanding.is_empty() && kind & 0x80 != 0 => {
+                let (id, sent, _) = outstanding[usize::from(arg) % outstanding.len()];
+                let g = model.keys[usize::from(id.get())].group;
+                model.record(g, true);
+                assert_eq!(pool.slow(id, sent, now), model.slow_cut(g, sent, now));
             }
             2 if !outstanding.is_empty() => {
-                let (id, sent) = outstanding.swap_remove(usize::from(arg) % outstanding.len());
+                let (id, sent, _) = outstanding.swap_remove(usize::from(arg) % outstanding.len());
                 let outcome = match (kind >> 2) % 7 {
                     0 | 1 => Outcome::Success,
                     2 => Outcome::Refused { retry_after_ms: None, sent },
