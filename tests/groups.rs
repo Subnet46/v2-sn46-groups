@@ -2,7 +2,7 @@
 
 use sn46_groups::{
     BACKOFF_MAX_MS, CUT_GAP_MS, Choice, DEAD_MS, GROW_HOLD_MS, KeyId, Learned, Outcome, Pool,
-    PoolError, Why,
+    PoolError, SLOW_CUT_AT, SLOW_WINDOW, Why,
 };
 
 fn key(index: u8) -> KeyId {
@@ -48,36 +48,73 @@ fn full_successes(pool: &mut Pool, n: u32, now: u64) {
     for _ in 0..n {
         let cap = pool.groups(now)[0].capacity;
         fill(pool, cap, now);
+        let _ = pool.on_time(key(0));
         pool.done(key(0), Outcome::Success, now);
     }
 }
 
 #[test]
-fn a_full_group_grows_an_eighth_per_quarter_of_fast_successes_up_to_the_maximum() {
+fn a_full_group_grows_an_eighth_per_fast_success_up_to_the_maximum() {
     let mut pool = Pool::new(1, 64, 200).unwrap();
-    full_successes(&mut pool, 15, 0);
-    assert_eq!(capacity(&pool), 64);
     full_successes(&mut pool, 1, 0);
-    assert_eq!(capacity(&pool), 72, "16 fast successes while full add 8");
-    full_successes(&mut pool, 2_000, 0);
+    assert_eq!(capacity(&pool), 72, "one fast success while full adds an eighth");
+    full_successes(&mut pool, 1, 0);
+    assert_eq!(capacity(&pool), 81);
+    full_successes(&mut pool, 20, 0);
     assert_eq!(capacity(&pool), 200, "never above the provider's maximum");
     let mut tiny = Pool::new(1, 1, 4).unwrap();
     full_successes(&mut tiny, 1, 0);
     assert_eq!(capacity(&tiny), 2, "at least one per success when small");
 }
 
+/// A call of a one-key pool, sent at generation `sent`, is late and then ends: what it taught.
+fn late_call(pool: &mut Pool, sent: u32, now: u64) -> Option<Learned> {
+    let told = pool.slow(key(0), sent, now);
+    pool.done(key(0), Outcome::Slow { sent }, now).or(told)
+}
+
+/// Ends `n` calls of a one-key pool late, sent at the group's current generation.
+fn late(pool: &mut Pool, n: u32, now: u64) -> Vec<Option<Learned>> {
+    let sent = pool.generation(key(0));
+    (0..n).map(|_| late_call(pool, sent, now)).collect()
+}
+
 #[test]
-fn capacity_regrows_within_minutes_after_a_cut() {
+fn capacity_regrows_within_seconds_after_a_cut() {
     let mut pool = Pool::new(1, 200, 200).unwrap();
     fill(&mut pool, 160, 0);
-    let slow = Outcome::Slow { sent: pool.generation(key(0)) };
-    pool.done(key(0), slow, 0);
-    assert_eq!(capacity(&pool), 120, "three quarters of the 160 it carried");
+    let cuts = late(&mut pool, SLOW_CUT_AT, 0);
+    assert!(cuts[..4].iter().all(Option::is_none), "four late calls cut nothing");
+    assert_eq!(capacity(&pool), 117, "the fifth: three quarters of the 156 it carried");
     full_successes(&mut pool, 100, GROW_HOLD_MS - 1);
-    assert_eq!(capacity(&pool), 120, "no growth right after a cut");
-    // About 12 completions a second, as long streams finish: back to 200 inside a minute.
-    full_successes(&mut pool, 600, GROW_HOLD_MS);
-    assert_eq!(capacity(&pool), 200);
+    assert_eq!(capacity(&pool), 117, "no growth right after a cut");
+    full_successes(&mut pool, 5, GROW_HOLD_MS);
+    assert_eq!(capacity(&pool), 200, "five fast successes while full: back at the maximum");
+}
+
+#[test]
+fn one_late_call_in_twenty_neither_cuts_nor_stops_growth() {
+    // The prod re-test of 7 Dec: Engy answered about one long prompt in ten past the bound, and
+    // each such call cut its key and held it from growing, so keys sat near 34 while one that
+    // escaped the opening cuts carried 229 at the same latency.
+    let mut pool = Pool::new(1, 32, 512).unwrap();
+    for at in 0..200u64 {
+        let now = at * CUT_GAP_MS;
+        let cap = capacity(&pool);
+        fill(&mut pool, cap, now);
+        assert_eq!(late(&mut pool, 1, now), [None], "one late call is no queue");
+        full_successes(&mut pool, SLOW_WINDOW - 1, now);
+    }
+    assert_eq!(capacity(&pool), 512);
+}
+
+#[test]
+fn a_late_call_alone_cuts_nothing_while_its_call_runs() {
+    let mut pool = Pool::new(1, 512, 512).unwrap();
+    fill(&mut pool, 40, 0);
+    let sent = pool.generation(key(0));
+    assert_eq!(pool.slow(key(0), sent, 0), None);
+    assert_eq!(capacity(&pool), 512);
 }
 
 #[test]
@@ -102,15 +139,18 @@ fn slow_successes_do_not_grow_capacity() {
 }
 
 #[test]
-fn a_provider_queueing_some_calls_does_not_grow_on_the_fast_ones() {
-    // It answers its first calls fast and queues the rest: the late ones, though sent before the
-    // last cut (stale, so they cut nothing), keep the group from growing on the fast ones.
+fn a_provider_queueing_a_quarter_of_its_calls_does_not_grow_on_the_fast_ones() {
+    // It answers some calls fast and queues the rest: the late ones, though sent before the last
+    // cut (stale, so they cut nothing), keep the group from growing on the fast ones.
     let mut pool = Pool::new(1, 16, 512).unwrap();
     fill(&mut pool, 16, 0);
     let stale = pool.generation(key(0)).wrapping_sub(1);
     for at in (GROW_HOLD_MS..GROW_HOLD_MS * 6).step_by(1_000) {
-        pool.done(key(0), Outcome::Slow { sent: stale }, at);
-        full_successes(&mut pool, 8, at);
+        for _ in 0..SLOW_CUT_AT {
+            late_call(&mut pool, stale, at);
+        }
+        fill(&mut pool, 16, at);
+        full_successes(&mut pool, SLOW_WINDOW - SLOW_CUT_AT, at);
     }
     assert_eq!(capacity(&pool), 16, "no growth while calls still come back late");
     full_successes(&mut pool, 8, GROW_HOLD_MS * 6 + GROW_HOLD_MS);
@@ -132,21 +172,27 @@ fn a_burst_of_refusals_cuts_once() {
 }
 
 #[test]
-fn a_slow_first_token_cuts_to_the_load_it_was_queued_at_without_ending_the_call() {
+fn late_calls_at_a_quarter_cut_by_at_most_half_without_ending_the_call() {
     let mut pool = Pool::new(1, 512, 512).unwrap();
     fill(&mut pool, 40, 0);
+    let stale = pool.generation(key(0)).wrapping_sub(1);
+    for _ in 0..SLOW_CUT_AT - 1 {
+        assert_eq!(late_call(&mut pool, stale, 0), None);
+    }
     let sent = pool.generation(key(0));
     let learned = pool.slow(key(0), sent, 0);
     let Some(Learned::Capacity { before, after, in_flight, why, .. }) = learned else {
         panic!("{learned:?}")
     };
-    assert_eq!((before, after, in_flight, why), (512, 30, 40, Why::Slow));
-    assert_eq!(pool.groups(0)[0].in_flight, 40, "the call is still running");
+    assert_eq!((before, after, in_flight, why), (512, 256, 36, Why::Slow), "half, not 27");
+    assert_eq!(pool.groups(0)[0].in_flight, 36, "the call is still running");
     assert_eq!(pool.done(key(0), Outcome::Slow { sent }, 5_000), None, "one cut per call");
     // A call sent after the cut that is slow again cuts again, a second later.
     let again = pool.generation(key(0));
     assert_eq!(pool.slow(key(0), again, 500), None, "not twice within a second");
+    assert_eq!(capacity(&pool), 256);
     assert!(pool.slow(key(0), again, CUT_GAP_MS).is_some());
+    assert_eq!(capacity(&pool), 128);
 }
 
 #[test]
@@ -314,4 +360,85 @@ fn a_shorter_retry_after_never_shortens_a_longer_cooldown() {
     pool.done(key(0), Outcome::Refused { retry_after_ms: Some(1_000), sent: 0 }, 10);
     assert_eq!(pool.groups(10)[0].closed_until_ms, 60_000);
     assert_eq!(pool.choose(30_000), Choice::Busy);
+}
+
+#[test]
+fn late_calls_the_router_gave_up_on_still_count() {
+    // Engy on 7 Dec: the router's first-token timer left queued calls, which end `Failed`.
+    let mut pool = Pool::new(1, 512, 512).unwrap();
+    fill(&mut pool, 100, 0);
+    let sent = pool.generation(key(0));
+    let mut cuts = Vec::new();
+    for _ in 0..SLOW_CUT_AT {
+        cuts.push(pool.slow(key(0), sent, 0));
+        assert_eq!(pool.done(key(0), Outcome::Failed, 0), None);
+    }
+    assert!(cuts[..4].iter().all(Option::is_none));
+    assert!(cuts[4].is_some(), "the fifth late call cuts, though none ended `Slow`");
+    assert_eq!(capacity(&pool), 256);
+}
+
+#[test]
+fn long_answers_still_streaming_count_as_on_time_from_their_first_token() {
+    // Codex pass 1: 45 answers that started in time and still stream, and five queued calls.
+    let mut pool = Pool::new(1, 512, 512).unwrap();
+    fill(&mut pool, 50, 0);
+    let sent = pool.generation(key(0));
+    for _ in 0..SLOW_CUT_AT {
+        for _ in 0..9 {
+            let _ = pool.on_time(key(0));
+        }
+        assert_eq!(pool.slow(key(0), sent, 0), None, "a tenth late is no queue");
+    }
+    assert_eq!(capacity(&pool), 512);
+}
+
+#[test]
+fn a_slow_cut_of_an_odd_capacity_keeps_the_larger_half() {
+    let mut pool = Pool::new(1, 3, 512).unwrap();
+    for at in 0..u64::from(SLOW_CUT_AT) {
+        chosen(&mut pool, at * CUT_GAP_MS);
+        late(&mut pool, 1, at * CUT_GAP_MS);
+    }
+    assert_eq!(capacity(&pool), 2, "half of 3, rounded up");
+}
+
+#[test]
+fn a_call_found_late_after_its_first_token_is_counted_once() {
+    // Codex pass 2: three calls in time and one counted on time then found late by the provider's
+    // usage, over and over, are a quarter late: the late one replaces its on-time count.
+    let mut pool = Pool::new(1, 512, 512).unwrap();
+    fill(&mut pool, 100, 0);
+    let sent = pool.generation(key(0));
+    let mut cut = None;
+    for _ in 0..SLOW_CUT_AT {
+        for _ in 0..3 {
+            pool.on_time(key(0));
+        }
+        let sample = pool.on_time(key(0));
+        cut = cut.or(pool.late_after_all(key(0), sample, sent, 0));
+    }
+    assert!(cut.is_some(), "five late of the last twenty");
+    assert_eq!(capacity(&pool), 256);
+}
+
+#[test]
+fn a_late_finding_after_its_sample_left_the_window_changes_nothing() {
+    // Codex pass 3: usage that comes after twenty newer first tokens must not mark a newer call.
+    let mut pool = Pool::new(1, 512, 512).unwrap();
+    fill(&mut pool, 100, 0);
+    let sent = pool.generation(key(0));
+    let old: Vec<u64> = (0..SLOW_CUT_AT).map(|_| pool.on_time(key(0))).collect();
+    for _ in 0..SLOW_WINDOW - SLOW_CUT_AT {
+        let _ = pool.on_time(key(0));
+    }
+    // Codex pass 4: even with the window at the cut share, an expired finding does nothing.
+    let stale = sent.wrapping_sub(1);
+    for _ in 0..SLOW_CUT_AT {
+        assert_eq!(pool.slow(key(0), stale, 0), None);
+    }
+    for sample in old {
+        assert_eq!(pool.late_after_all(key(0), sample, sent, 0), None);
+    }
+    assert_eq!(capacity(&pool), 512, "nothing cut for the expired findings");
 }

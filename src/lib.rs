@@ -3,14 +3,19 @@
 //! is an argument, so every rule is deterministic and fuzzable.
 //!
 //! - Each key starts as its own group, at the provider's starting capacity (`sn46-providers`).
-//! - Congestion is a refusal (429, account busy) or a slow first token (the provider queued the
-//!   call): it cuts the group to three quarters of what it carries, never below one, at most once
-//!   per [`CUT_GAP_MS`] and only for a call sent since the group's last cut (its generation), so
-//!   the calls of one overload cut once, not once each. A refusal also closes the refused key for
-//!   the provider's Retry-After, or for 2 s doubling to 60 s.
-//! - [`GROW_HOLD_MS`] after its last congestion signal (one too stale to cut included), a full
-//!   group grows by an eighth of its capacity per quarter of its capacity of fast successes, up to
-//!   the provider's maximum.
+//! - Congestion is a refusal (429, account busy), or late first tokens on [`SLOW_CUT_AT`] of the
+//!   group's last [`SLOW_WINDOW`] calls (the provider queues them): it cuts the group to three
+//!   quarters of what it carries, never below one, and a slow cut never below half its capacity; at
+//!   most once per [`CUT_GAP_MS`] and only for a call sent since the group's last cut (its
+//!   generation), so the calls of one overload cut once, not once each. One late call alone is a
+//!   long prompt or a slow moment, not a queue: it cuts nothing (prod re-test of 7 Dec, where
+//!   single late calls in an opening burst held Engy keys near 34 while one such key carried 229 at
+//!   the same latency). Calls are counted as their first tokens come ([`Pool::on_time`],
+//!   [`Pool::slow`]). A refusal also closes the refused key for the provider's Retry-After, or for
+//!   2 s doubling to 60 s.
+//! - [`GROW_HOLD_MS`] after its last congestion signal (a refusal, a stale one included, or late
+//!   calls at the cut share), each fast success of a full group grows it by an eighth of its
+//!   capacity (at least one), up to the provider's maximum.
 //! - Two groups merge when, [`MERGE_AFTER`] times within ten minutes, a key of one is refused
 //!   within a second of a key of the other while the two together carried less than their
 //!   capacities: they share a limit. The merged group keeps the larger capacity, not the sum.
@@ -29,6 +34,10 @@ pub const KEYS_MAX: usize = 8;
 pub const CUT_GAP_MS: u64 = 1_000;
 /// How long after a cut a group does not grow.
 pub const GROW_HOLD_MS: u64 = 10_000;
+/// The last calls of a group whose first tokens are weighed for a slow cut.
+pub const SLOW_WINDOW: u32 = 20;
+/// Late calls among the last [`SLOW_WINDOW`] that make the group congested: a quarter.
+pub const SLOW_CUT_AT: u32 = 5;
 /// The first wait after a refusal without Retry-After; doubled on each refusal in a row.
 pub const BACKOFF_FIRST_MS: u64 = 2_000;
 /// The longest wait after a refusal, Retry-After included.
@@ -64,7 +73,8 @@ impl KeyId {
 pub enum Outcome {
     /// The provider answered, its first token in time.
     Success,
-    /// The provider answered, its first token late: it queued the call (congestion).
+    /// The provider answered, its first token late. Its lateness was counted when [`Pool::slow`]
+    /// was told of it, which every late call is first; here it may complete a slow cut.
     Slow { sent: u32 },
     /// 429 or "account busy", with the provider's Retry-After if it gave one. A refusal counts
     /// whenever it arrives, also after 17 s.
@@ -155,7 +165,10 @@ struct Key {
 #[derive(Debug, Clone, Copy, Default)]
 struct Group {
     capacity: u32,
-    full_successes: u32,
+    /// Its last [`SLOW_WINDOW`] ended calls, newest in bit 0: 1 for a late first token.
+    late: u32,
+    /// Calls counted since the pool began: the next one's sample number (see [`Pool::on_time`]).
+    seen: u64,
     /// Raised by every cut and merge: a call sent before it is no evidence against the new size.
     generation: u32,
     last_cut_ms: Option<u64>,
@@ -284,7 +297,7 @@ impl Pool {
             Outcome::Success => self.succeeded(id, in_flight >= self.group(first).capacity, now_ms),
             Outcome::Slow { sent } => {
                 self.answered(id);
-                self.cut(first, sent, Why::Slow, now_ms)
+                self.slow_cut(first, sent, now_ms)
             }
             Outcome::Refused { retry_after_ms, sent } => {
                 // The merge test weighs what the group could carry before this refusal cut it.
@@ -307,18 +320,73 @@ impl Pool {
         learned
     }
 
-    /// A call through `id`, still in flight, got its first token late: the provider queued it.
-    /// Cuts as a [`Outcome::Slow`] would, without ending the call; its end then reports
-    /// `Outcome::Slow` again, which this cut has made stale.
+    /// A call through `id`, still in flight, got its first token late (or none by its bound): the
+    /// provider may be queueing it. Counted once, now, among the group's last calls, so a late
+    /// call the router gives up on still counts; a slow cut may follow without ending the call.
     pub fn slow(&mut self, id: KeyId, sent: u32, now_ms: u64) -> Option<Learned> {
         debug_assert!(self.key(id).in_flight > 0, "slow for a call that was never chosen");
-        let learned = self.cut(self.group_of(id), sent, Why::Slow, now_ms);
+        let first = self.group_of(id);
+        self.record(first, true);
+        let learned = self.slow_cut(first, sent, now_ms);
         self.debug_check();
         learned
     }
 
-    /// Cuts group `first` to three quarters of what it carries, never below one, unless the call
-    /// was sent before its last cut or the last cut was under [`CUT_GAP_MS`] ago.
+    /// A call through `id`, still in flight, got its first token in time. Counted once, now, among
+    /// the group's last calls: at the same point in a call as a late one, so long answers still
+    /// streaming do not leave only the late calls counted.
+    /// Returns the call's sample number, for [`Pool::late_after_all`].
+    pub fn on_time(&mut self, id: KeyId) -> u64 {
+        debug_assert!(self.key(id).in_flight > 0, "on time for a call that was never chosen");
+        let first = self.group_of(id);
+        let sample = self.group(first).seen;
+        self.record(first, false);
+        sample
+    }
+
+    /// A call through `id` counted [`Pool::on_time`] as `sample` turned out late after all (the
+    /// provider's own count of the prompt it read): that sample becomes late, so the call is
+    /// counted once. A sample that has left the window, or a group merged since, changes nothing.
+    /// A slow cut may follow, as after [`Pool::slow`].
+    pub fn late_after_all(
+        &mut self,
+        id: KeyId,
+        sample: u64,
+        sent: u32,
+        now_ms: u64,
+    ) -> Option<Learned> {
+        debug_assert!(self.key(id).in_flight > 0, "late for a call that was never chosen");
+        let first = self.group_of(id);
+        let group = self.groups.get_mut(usize::from(first))?;
+        let age = group.seen.checked_sub(sample).and_then(|newer| newer.checked_sub(1));
+        let age = age.filter(|age| *age < u64::from(SLOW_WINDOW))?;
+        let bit = u32::try_from(age).ok().and_then(|age| 1u32.checked_shl(age));
+        group.late |= bit.unwrap_or(0);
+        let learned = self.slow_cut(first, sent, now_ms);
+        self.debug_check();
+        learned
+    }
+
+    /// Notes a call of group `first` among its last [`SLOW_WINDOW`]: late, or answered in time.
+    fn record(&mut self, first: u8, late: bool) {
+        if let Some(group) = self.groups.get_mut(usize::from(first)) {
+            let window = 1u32.checked_shl(SLOW_WINDOW).map_or(u32::MAX, |w| w.wrapping_sub(1));
+            group.late = (group.late.wrapping_shl(1) | u32::from(late)) & window;
+            group.seen = group.seen.saturating_add(1);
+        }
+    }
+
+    /// Cuts group `first` for late first tokens once [`SLOW_CUT_AT`] of its last calls were late.
+    fn slow_cut(&mut self, first: u8, sent: u32, now_ms: u64) -> Option<Learned> {
+        if self.group(first).late.count_ones() < SLOW_CUT_AT {
+            return None;
+        }
+        self.cut(first, sent, Why::Slow, now_ms)
+    }
+
+    /// Cuts group `first` to three quarters of what it carries, never below one (for late calls,
+    /// never below half its capacity), unless the call was sent before its last cut or the last cut
+    /// was under [`CUT_GAP_MS`] ago.
     fn cut(&mut self, first: u8, sent: u32, why: Why, now_ms: u64) -> Option<Learned> {
         let in_flight = self.group_in_flight(first);
         let group = self.groups.get_mut(usize::from(first))?;
@@ -328,11 +396,11 @@ impl Pool {
             return None;
         }
         let before = group.capacity;
-        let after = (u64::from(before.min(in_flight)) * 3 / 4).max(1);
+        let floor = if why == Why::Slow { before.div_ceil(2) } else { 0 };
+        let after = (u64::from(before.min(in_flight)) * 3 / 4).max(u64::from(floor)).max(1);
         let after = u32::try_from(after).unwrap_or(before).min(before);
         group.generation = group.generation.wrapping_add(1);
         group.last_cut_ms = Some(now_ms);
-        group.full_successes = 0;
         group.capacity = after;
         (after < before).then_some(Learned::Capacity {
             group: KeyId(first),
@@ -359,12 +427,7 @@ impl Pool {
         if !full || held || group.capacity >= capacity_max {
             return None;
         }
-        group.full_successes = group.full_successes.saturating_add(1);
-        if group.full_successes < (group.capacity / 4).max(1) {
-            return None;
-        }
         let before = group.capacity;
-        group.full_successes = 0;
         group.capacity = before.saturating_add((before / 8).max(1)).min(capacity_max);
         Some(Learned::Capacity {
             group: KeyId(first),
@@ -455,7 +518,9 @@ impl Pool {
             let generation = k.generation.max(j.generation).wrapping_add(1);
             let last_cut_ms = k.last_cut_ms.max(j.last_cut_ms);
             let congested_ms = k.congested_ms.max(j.congested_ms);
-            *group = Group { capacity, full_successes: 0, generation, last_cut_ms, congested_ms };
+            // Every sample of either group leaves the window with the calls counted in it.
+            let seen = k.seen.max(j.seen).saturating_add(u64::from(SLOW_WINDOW));
+            *group = Group { capacity, late: 0, seen, generation, last_cut_ms, congested_ms };
         }
         if let Some(group) = self.groups.get_mut(usize::from(joined)) {
             *group = Group::default();
