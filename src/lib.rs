@@ -21,9 +21,13 @@
 //!   capacities: they share a limit. The merged group keeps the larger capacity, not the sum.
 //!   Groups never split within a boot; what was learned is lost on a restart (accepted).
 //! - A key refused as unauthorised or unpaid (401, 402, 403) is dead for ten minutes.
-//! - The next request goes to the open, live key with the fewest in flight whose group has room;
-//!   among equals, the one refused longest ago, then the lowest index. A key whose account is about
-//!   to run dry is skipped ([`runway`], ADR 0027).
+//! - The next request goes to an open, live key whose group has room: one of the group the router
+//!   asked for when that group has such a key ([`Wish::group`]: a provider's prompt cache belongs
+//!   to the account, so the router's choice of group is where the conversation's cache is), and in
+//!   it the key the conversation hashes to ([`Wish::conversation`]: some providers cache per key).
+//!   Otherwise, and without a wish, the key with the fewest in flight; among equals, the one
+//!   refused longest ago, then the lowest index. A key whose account is about to run dry is skipped
+//!   ([`runway`], ADR 0027).
 #![forbid(unsafe_code)]
 
 pub mod runway;
@@ -83,6 +87,17 @@ pub enum Outcome {
     Dead,
     /// Anything else (a broken connection, a 5xx): the request is released, nothing is learned.
     Failed,
+}
+
+/// What the router asked for with a call (ADR 0031). Both are wishes: a call is never refused
+/// for them, it goes to another key as it did before there were any.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Wish {
+    /// A key of the group the router's slot names: the account that served the conversation.
+    pub group: Option<KeyId>,
+    /// The conversation's key: within the wished group, the same conversation takes the same key
+    /// while that key is open, whatever its load.
+    pub conversation: Option<u64>,
 }
 
 /// Where the next request goes.
@@ -177,6 +192,21 @@ struct Group {
     congested_ms: Option<u64>,
 }
 
+/// A key's place in a choice, lowest first: outside the wished group, how far the conversation
+/// hashes from it, its calls in flight, when it was last refused.
+type Rank = (bool, u64, u32, Option<u64>);
+
+/// How far `conversation` hashes from key `index`: the smallest of a group's open keys takes it
+/// (rendezvous hashing: a key that closes moves only its own conversations).
+fn distance(conversation: u64, index: usize) -> u64 {
+    // SplitMix64's finaliser over the pair.
+    let index = u64::try_from(index).unwrap_or(0).wrapping_add(1);
+    let mut z = conversation ^ index.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
 /// The keys of one provider in this proxy.
 #[derive(Debug, Clone)]
 pub struct Pool {
@@ -254,11 +284,19 @@ impl Pool {
     /// As [`Pool::choose`], never key `i` when bit `i` of `skip` is set (its account is about to
     /// run dry): `Busy` when only skipped keys could take it.
     pub fn choose_skipping(&mut self, now_ms: u64, skip: u8) -> Choice {
+        self.choose_for(now_ms, skip, Wish::default())
+    }
+
+    /// As [`Pool::choose_skipping`], with the router's wish: a key of the wished group when one
+    /// of them can take the call, and in that group the conversation's key.
+    pub fn choose_for(&mut self, now_ms: u64, skip: u8, wish: Wish) -> Choice {
         self.debug_check();
+        // A wish naming a key this pool does not have is no wish.
+        let wished = wish.group.filter(|id| id.at() < self.keys.len()).map(|id| self.group_of(id));
         if !self.keys.iter().any(|key| Self::live(key, now_ms)) {
             return Choice::NoLiveKey;
         }
-        let mut best: Option<(usize, Key)> = None;
+        let mut best: Option<(Rank, usize)> = None;
         for (index, key) in self.keys.iter().enumerate() {
             let room = self.group_in_flight(key.group) < self.group(key.group).capacity;
             let skipped =
@@ -266,15 +304,19 @@ impl Pool {
             if !Self::open(key, now_ms) || !room || skipped {
                 continue;
             }
-            // Fewest in flight; then refused longest ago (never refused first); then lowest index.
-            let better = best.is_none_or(|(_, held)| {
-                (key.in_flight, key.refused_at_ms) < (held.in_flight, held.refused_at_ms)
-            });
-            if better {
-                best = Some((index, *key));
+            // The wished group first, and in it the conversation's key; then fewest in flight;
+            // then refused longest ago (never refused first); then lowest index.
+            let outside = wished != Some(key.group);
+            let away = match wish.conversation {
+                Some(conversation) if !outside => distance(conversation, index),
+                _ => 0,
+            };
+            let rank = (outside, away, key.in_flight, key.refused_at_ms);
+            if best.is_none_or(|(held, _)| rank < held) {
+                best = Some((rank, index));
             }
         }
-        let Some((index, _)) = best else {
+        let Some((_, index)) = best else {
             return Choice::Busy;
         };
         let Some(key) = self.keys.get_mut(index) else {

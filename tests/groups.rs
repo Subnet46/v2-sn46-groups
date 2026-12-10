@@ -2,7 +2,7 @@
 
 use sn46_groups::{
     BACKOFF_MAX_MS, CUT_GAP_MS, Choice, DEAD_MS, GROW_HOLD_MS, KeyId, Learned, Outcome, Pool,
-    PoolError, SLOW_CUT_AT, SLOW_WINDOW, Why,
+    PoolError, SLOW_CUT_AT, SLOW_WINDOW, Why, Wish,
 };
 
 fn key(index: u8) -> KeyId {
@@ -441,4 +441,102 @@ fn a_late_finding_after_its_sample_left_the_window_changes_nothing() {
         assert_eq!(pool.late_after_all(key(0), sample, sent, 0), None);
     }
     assert_eq!(capacity(&pool), 512, "nothing cut for the expired findings");
+}
+
+/// Three keys merged into one group of capacity 8: all three refused together, round after round
+/// (the first merge takes three, the second three more within the ten minutes).
+/// Nothing is left in flight and every key is open again at [`AT`].
+fn merged_three() -> Pool {
+    let mut pool = Pool::new(3, 8, 512).unwrap();
+    for round in 0..8u64 {
+        if pool.groups(round * 60_000).len() == 1 {
+            break;
+        }
+        let at = round * 60_000;
+        let held: Vec<KeyId> = (0..3).map(|_| chosen(&mut pool, at)).collect();
+        assert_eq!(held.iter().map(|id| id.get()).sum::<u8>(), 3, "one call on each key");
+        for id in held {
+            let outcome = refused_stale(&pool, id);
+            let _ = pool.done(id, outcome, at + u64::from(id.get()) * 100);
+        }
+    }
+    assert_eq!(pool.groups(AT).len(), 1, "one group of three keys");
+    pool
+}
+
+const AT: u64 = 3_600_000;
+
+fn wished(pool: &mut Pool, wish: Wish) -> KeyId {
+    match pool.choose_for(AT, 0, wish) {
+        Choice::Key(id) => id,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_conversation_takes_the_same_key_of_its_group_whatever_the_load() {
+    let mut pool = merged_three();
+    let wish = Wish { group: Some(key(0)), conversation: Some(0x5EED) };
+    let home = wished(&mut pool, wish);
+    for _ in 0..5 {
+        assert_eq!(wished(&mut pool, wish), home, "six in flight on one key, none on the others");
+    }
+    // Without a conversation the call goes to the key with the fewest in flight, as before.
+    assert_ne!(wished(&mut pool, Wish { group: Some(key(0)), conversation: None }), home);
+}
+
+#[test]
+fn conversations_spread_over_the_keys_of_a_group() {
+    let mut pool = merged_three();
+    let mut seen = [0u32; 3];
+    for conversation in 0..300u64 {
+        let wish = Wish { group: Some(key(1)), conversation: Some(conversation * 0x9E37_79B9) };
+        let id = wished(&mut pool, wish);
+        seen[usize::from(id.get())] += 1;
+        assert_eq!(pool.done(id, Outcome::Failed, AT), None);
+    }
+    assert!(seen.iter().all(|&n| n > 60), "{seen:?}");
+}
+
+#[test]
+fn a_closed_key_moves_only_its_own_conversations() {
+    let mut pool = merged_three();
+    let homes: Vec<KeyId> = (0..200u64)
+        .map(|c| {
+            let id = wished(&mut pool, Wish { group: Some(key(0)), conversation: Some(c << 20) });
+            assert_eq!(pool.done(id, Outcome::Failed, AT), None);
+            id
+        })
+        .collect();
+    // Key 2 is refused: closed for its back-off.
+    let held = wished(&mut pool, Wish { group: Some(key(0)), conversation: Some(0) });
+    assert_eq!(held, homes[0]);
+    let closed = key(2);
+    while wished(&mut pool, Wish::default()) != closed {}
+    let outcome = refused_stale(&pool, closed);
+    let _ = pool.done(closed, outcome, AT);
+    for (c, home) in homes.iter().enumerate() {
+        let wish = Wish { group: Some(key(0)), conversation: Some((c as u64) << 20) };
+        let id = wished(&mut pool, wish);
+        if *home == closed {
+            assert_ne!(id, closed, "a closed key takes nothing");
+        } else {
+            assert_eq!(id, *home, "conversation {c} keeps its key");
+        }
+        assert_eq!(pool.done(id, Outcome::Failed, AT), None);
+    }
+}
+
+#[test]
+fn the_wished_group_is_taken_while_it_has_room_and_another_when_it_is_full() {
+    let mut pool = Pool::new(3, 2, 512).unwrap();
+    let wish = Wish { group: Some(key(2)), conversation: Some(7) };
+    assert_eq!(pool.choose_for(0, 0, wish), Choice::Key(key(2)));
+    assert_eq!(pool.choose_for(0, 0, wish), Choice::Key(key(2)), "not the idle keys 0 and 1");
+    assert_eq!(pool.choose_for(0, 0, wish), Choice::Key(key(0)), "full: the least busy other");
+    // A skipped key is never taken, wished or not; a wish for a key the pool lacks is no wish.
+    let mut pool = Pool::new(3, 2, 512).unwrap();
+    assert_eq!(pool.choose_for(0, 0b100, wish), Choice::Key(key(0)));
+    let none = Wish { group: KeyId::new(7), conversation: Some(7) };
+    assert_eq!(pool.choose_for(0, 0, none), Choice::Key(key(1)));
 }
