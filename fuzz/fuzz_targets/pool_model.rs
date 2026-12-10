@@ -2,9 +2,11 @@
 //! steps. After every step: the same choice, the same groups (keys, dead keys, capacity, load, when
 //! closed), and capacity between 1 and the provider's maximum. Also: a chosen key was open, alive and
 //! had room in its group; merges happen only where the reference saw three correlated refusals.
+//! Half the choices carry a wish (a group, with or without a conversation): the wished group's key
+//! is taken while one of them can, the conversation's own among them.
 #![no_main]
 use libfuzzer_sys::fuzz_target;
-use sn46_groups::{Choice, GroupView, KeyId, Learned, Outcome, Pool, Why};
+use sn46_groups::{Choice, GroupView, KeyId, Learned, Outcome, Pool, Why, Wish};
 
 #[derive(Clone, Copy, Default)]
 struct K {
@@ -35,7 +37,14 @@ impl Model {
     fn load(&self, g: usize) -> u32 {
         self.keys.iter().filter(|k| k.group == g).map(|k| k.in_flight).sum()
     }
-    fn choose(&mut self, now: u64) -> Choice {
+    /// How far a conversation hashes from key `i` (SplitMix64's finaliser over the pair).
+    fn away(conversation: u64, i: usize) -> u64 {
+        let mut z = conversation ^ (i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+    fn choose(&mut self, now: u64, wish: Wish) -> Choice {
         if self.keys.iter().all(|k| k.dead_until > now) {
             return Choice::NoLiveKey;
         }
@@ -43,7 +52,18 @@ impl Model {
             let k = self.keys[i];
             k.dead_until <= now && k.closed_until <= now && self.load(k.group) < self.cap[k.group]
         });
-        let Some(i) = eligible.min_by_key(|&i| (self.keys[i].in_flight, self.keys[i].refused_at, i)) else {
+        let wished = wish
+            .group
+            .map(|id| usize::from(id.get()))
+            .filter(|&i| i < self.keys.len())
+            .map(|i| self.keys[i].group);
+        let rank = |i: usize| {
+            let k = self.keys[i];
+            let inside = wished == Some(k.group);
+            let away = wish.conversation.filter(|_| inside).map_or(0, |c| Self::away(c, i));
+            (!inside, away, k.in_flight, k.refused_at, i)
+        };
+        let Some(i) = eligible.min_by_key(|&i| rank(i)) else {
             return Choice::Busy;
         };
         self.keys[i].in_flight += 1;
@@ -194,8 +214,16 @@ fuzz_target!(|data: &[u8]| {
         let (kind, arg) = (op[0], op.get(1).copied().unwrap_or(0));
         match kind % 4 {
             0 | 1 => {
-                let got = pool.choose(now);
-                assert_eq!(got, model.choose(now));
+                // Every second choice wishes for a group (maybe one the pool lacks), and half of
+                // those for one of sixteen conversations.
+                let wish = if kind % 4 == 1 {
+                    let conversation = (arg & 8 != 0).then_some(u64::from(arg >> 4));
+                    Wish { group: KeyId::new(arg & 7), conversation }
+                } else {
+                    Wish::default()
+                };
+                let got = pool.choose_for(now, 0, wish);
+                assert_eq!(got, model.choose(now, wish));
                 if let Choice::Key(id) = got {
                     outstanding.push((id, pool.generation(id), None));
                 }
